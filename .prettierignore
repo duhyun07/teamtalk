@@ -1,0 +1,4 @@
+AGENTS.md
+dist/
+coverage/
+package-lock.json

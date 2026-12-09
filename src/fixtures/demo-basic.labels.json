@@ -1,0 +1,137 @@
+{
+  "file": "demo-basic.txt",
+  "note": "가상 인물·가상 연락처로 만든 데모 데이터. 정답 라벨은 사람이 작성한 기대값.",
+  "senders": [
+    "표지안",
+    "탁예준",
+    "변하람",
+    "육서진"
+  ],
+  "pii": [
+    {
+      "msgId": "m0014",
+      "type": "name",
+      "text": "하람"
+    },
+    {
+      "msgId": "m0019",
+      "type": "name",
+      "text": "예준"
+    },
+    {
+      "msgId": "m0022",
+      "type": "name",
+      "text": "서진"
+    },
+    {
+      "msgId": "m0027",
+      "type": "phone",
+      "text": "010-0000-1234"
+    },
+    {
+      "msgId": "m0041",
+      "type": "name",
+      "text": "예준"
+    },
+    {
+      "msgId": "m0048",
+      "type": "name",
+      "text": "하람"
+    },
+    {
+      "msgId": "m0055",
+      "type": "name",
+      "text": "서진"
+    },
+    {
+      "msgId": "m0063",
+      "type": "email",
+      "text": "yejun.demo@example.com"
+    },
+    {
+      "msgId": "m0069",
+      "type": "name",
+      "text": "서진"
+    },
+    {
+      "msgId": "m0071",
+      "type": "name",
+      "text": "하람"
+    },
+    {
+      "msgId": "m0077",
+      "type": "name",
+      "text": "예준"
+    },
+    {
+      "msgId": "m0080",
+      "type": "name",
+      "text": "서진"
+    }
+  ],
+  "expectedTasks": [
+    {
+      "title": "설문지 작성",
+      "aliases": [
+        "설문지",
+        "설문 제작",
+        "설문지 제작"
+      ],
+      "owner": "변하람",
+      "status": "done",
+      "deadline": "2026-12-09"
+    },
+    {
+      "title": "자료조사",
+      "aliases": [
+        "자료 조사",
+        "선행연구 조사"
+      ],
+      "owner": "탁예준",
+      "status": "done",
+      "deadline": "2026-12-11"
+    },
+    {
+      "title": "설문 결과 분석",
+      "aliases": [
+        "분석",
+        "결과 분석",
+        "설문 분석"
+      ],
+      "owner": "육서진",
+      "status": "done",
+      "deadline": "2026-12-12"
+    },
+    {
+      "title": "PPT 제작",
+      "aliases": [
+        "PPT",
+        "발표자료",
+        "발표 자료"
+      ],
+      "owner": "표지안",
+      "status": "done",
+      "deadline": "2026-12-14"
+    },
+    {
+      "title": "발표",
+      "aliases": [
+        "발표 준비",
+        "발표하기"
+      ],
+      "owner": "육서진",
+      "status": "in_progress",
+      "deadline": "2026-12-15"
+    },
+    {
+      "title": "보고서 작성",
+      "aliases": [
+        "보고서",
+        "최종 보고서"
+      ],
+      "owner": "변하람",
+      "status": "done",
+      "deadline": "2026-12-14"
+    }
+  ]
+}

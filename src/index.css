@@ -1,0 +1,19 @@
+@import "tailwindcss";
+
+@theme {
+  --color-navy-950: #0a1530;
+  --color-navy-900: #0f1e3d;
+  --color-navy-800: #1a2c52;
+  --color-navy-700: #284070;
+  --color-navy-100: #e6ebf5;
+  --color-navy-50: #f3f6fb;
+  --color-mint-700: #0f8a72;
+  --color-mint-600: #16a587;
+  --color-mint-500: #2ec4a6;
+  --color-mint-100: #d6f5ee;
+  --color-mint-50: #edfbf7;
+  --font-sans: "Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", system-ui, sans-serif;
+}
+
+html, body { background: var(--color-navy-50); color: var(--color-navy-900); }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
