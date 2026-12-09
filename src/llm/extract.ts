@@ -5,15 +5,26 @@ import { chunkMessages, type Chunk } from "./chunk";
 import { buildUserPrompt, SYSTEM_PROMPT } from "./prompt";
 import { buildJsonSchema, validateEvents, type LlmEvent, type ValidationIssue } from "./schema";
 
-/** 모델 호출 함수. (system, user, jsonSchema) → 원시 응답 텍스트 */
-export type ChatFn = (system: string, user: string, jsonSchema: string) => Promise<{ text: string; finishReason?: string }>;
+/** 모델 호출 함수. (system, user, jsonSchema, onDelta) → 원시 응답 텍스트 */
+export type ChatFn = (
+  system: string,
+  user: string,
+  jsonSchema: string,
+  onDelta?: (generatedChunks: number) => void,
+) => Promise<{ text: string; finishReason?: string; promptTokens?: number; completionTokens?: number }>;
 
 export interface ExtractProgress {
   chunk: number; // 처리 완료한 청크 수
   total: number;
   events: number;
   phase: "running" | "retry" | "done";
+  /** 현재 구간에서 생성한 스트림 조각 수 (대략 토큰 수) */
+  generated?: number;
+  /** 현재 구간 시작 후 경과 ms */
+  chunkElapsedMs?: number;
 }
+
+const LOG = (...a: unknown[]) => console.info("[팀톡]", ...a);
 
 export interface ExtractOutput {
   result: AnalysisResult;
@@ -34,18 +45,40 @@ export async function runExtraction(opts: {
   const started = performance.now();
   const timeOf = new Map(opts.maskedMessages.map((m) => [m.id, m.timestamp.getTime()]));
   const reducer = new TaskReducer((id) => timeOf.get(id));
-  const chunks = chunkMessages(opts.maskedMessages, opts.chunkBudget ?? 1200);
+  const chunks = chunkMessages(opts.maskedMessages, opts.chunkBudget ?? 1600);
   const allEvents: (LlmEvent & { chunkIndex: number })[] = [];
   const validationIssues: ValidationIssue[] = [];
 
+  LOG(`구간 ${chunks.length}개로 분할`, chunks.map((c) => `${c.messages.length}개/${c.tokens}tok(추정)`));
   for (const chunk of chunks) {
     if (opts.signal?.aborted) throw new DOMException("분석이 취소되었습니다.", "AbortError");
-    const events = await extractChunk(chunk, opts.pseudonyms, reducer, opts.chat, validationIssues, () =>
-      opts.onProgress?.({ chunk: chunk.index, total: chunks.length, events: allEvents.length, phase: "retry" }),
+    const chunkStart = performance.now();
+    let phase: ExtractProgress["phase"] = "running";
+    const report = (generated?: number) =>
+      opts.onProgress?.({
+        chunk: chunk.index,
+        total: chunks.length,
+        events: allEvents.length,
+        phase,
+        generated,
+        chunkElapsedMs: performance.now() - chunkStart,
+      });
+    report(0);
+    const events = await extractChunk(
+      chunk,
+      opts.pseudonyms,
+      reducer,
+      opts.chat,
+      validationIssues,
+      () => {
+        phase = "retry";
+        report(0);
+      },
+      report,
     );
+    LOG(`구간 ${chunk.index + 1}/${chunks.length} 완료: 이벤트 ${events.length}개, ${Math.round(performance.now() - chunkStart)}ms`);
     reducer.applyAll(events);
     allEvents.push(...events.map((e) => ({ ...e, chunkIndex: chunk.index })));
-    opts.onProgress?.({ chunk: chunk.index + 1, total: chunks.length, events: allEvents.length, phase: "running" });
   }
 
   const issues: Issue[] = validationIssues.map((v) => ({
@@ -64,7 +97,8 @@ export async function runExtraction(opts: {
 }
 
 function evidenceOf(raw: unknown): string[] {
-  const ev = (raw as { evidence?: unknown })?.evidence;
+  const r = raw as { evidence?: unknown; ev?: unknown } | null;
+  const ev = r?.evidence ?? r?.ev;
   return Array.isArray(ev) ? ev.filter((x): x is string => typeof x === "string" && /^m\d{4}$/.test(x)) : [];
 }
 
@@ -75,6 +109,7 @@ async function extractChunk(
   chat: ChatFn,
   issuesOut: ValidationIssue[],
   onRetry: () => void,
+  onDelta: (n: number) => void,
 ): Promise<LlmEvent[]> {
   const ids = chunk.messages.map((m) => m.id);
   const schema = buildJsonSchema(pseudonyms, ids);
@@ -85,14 +120,19 @@ async function extractChunk(
     if (attempt > 0) onRetry();
     let text: string;
     try {
-      const r = await chat(SYSTEM_PROMPT, user, schema);
+      const r = await chat(SYSTEM_PROMPT, user, schema, onDelta);
       text = r.text;
+      LOG(`구간 ${chunk.index + 1} 응답`, { finish: r.finishReason, prompt: r.promptTokens, completion: r.completionTokens });
+      LOG(text.slice(0, 2000));
       if (r.finishReason === "length") {
         lastIssues = [{ chunkIndex: chunk.index, reason: "응답이 길이 제한으로 잘림", raw: text.slice(-300) }];
         continue;
       }
     } catch (e) {
+      console.error("[팀톡] 모델 호출 오류", e);
       lastIssues = [{ chunkIndex: chunk.index, reason: "모델 호출 오류: " + String(e), raw: null }];
+      // 컨텍스트 초과 같은 오류는 재시도해도 같으므로 바로 중단
+      if (/context|prompt.*(long|exceed)|exceed/i.test(String(e))) break;
       continue;
     }
     const v = validateEvents(text, pseudonyms, ids, chunk.index);
@@ -106,28 +146,64 @@ async function extractChunk(
   return [];
 }
 
-/** WebLLM 엔진으로 ChatFn 만들기 */
+/** 한 구간 생성 시간 제한. 넘으면 생성을 중단하고 잘린 응답으로 처리(재시도) */
+const CHUNK_TIMEOUT_MS = 180_000;
+
+interface StreamChunk {
+  choices: { delta?: { content?: string | null }; finish_reason?: string | null }[];
+  usage?: { prompt_tokens?: number; completion_tokens?: number };
+}
+
+/** WebLLM 엔진으로 ChatFn 만들기 (스트리밍: 진행 상황 표시 + 시간 제한) */
 export function webllmChat(engine: {
   chat: { completions: { create: (req: never) => Promise<unknown> } };
+  interruptGenerate: () => void;
 }): ChatFn {
-  return async (system, user, jsonSchema) => {
+  return async (system, user, jsonSchema, onDelta) => {
     const req = {
       messages: [
         { role: "system", content: system },
         { role: "user", content: user },
       ],
       temperature: 0,
-      max_tokens: 1000,
+      max_tokens: 700,
       // 확인: chat_completion.d.ts ResponseFormat — schema 는 문자열, type 은 json_object 여야 함
       response_format: { type: "json_object", schema: jsonSchema },
       // 확인: chat_completion.d.ts extra_body.enable_thinking=false → 빈 <think></think> 를 미리 넣어 thinking 생략
       extra_body: { enable_thinking: false },
-      stream: false,
+      stream: true,
+      stream_options: { include_usage: true },
     };
-    const res = (await engine.chat.completions.create(req as never)) as {
-      choices: { message: { content: string | null }; finish_reason?: string }[];
-    };
-    const c = res.choices[0];
-    return { text: c?.message.content ?? "", finishReason: c?.finish_reason };
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      engine.interruptGenerate();
+    }, CHUNK_TIMEOUT_MS);
+    try {
+      const stream = (await engine.chat.completions.create(req as never)) as AsyncIterable<StreamChunk>;
+      let text = "";
+      let n = 0;
+      let finishReason: string | undefined;
+      let usage: StreamChunk["usage"];
+      for await (const c of stream) {
+        const ch = c.choices[0];
+        if (ch?.delta?.content) {
+          text += ch.delta.content;
+          n++;
+          if (n % 8 === 0) onDelta?.(n);
+        }
+        if (ch?.finish_reason) finishReason = ch.finish_reason;
+        if (c.usage) usage = c.usage;
+      }
+      onDelta?.(n);
+      return {
+        text,
+        finishReason: timedOut ? "length" : finishReason,
+        promptTokens: usage?.prompt_tokens,
+        completionTokens: usage?.completion_tokens,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   };
 }

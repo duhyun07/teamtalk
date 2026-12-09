@@ -90,11 +90,15 @@ export function Analyze({
           <h2 className="text-sm font-bold">2. 업무 이벤트 추출</h2>
           <p className="mb-2 text-xs text-navy-700">대화를 구간으로 나눠 순서대로 분석합니다. 분석 중 대화 내용은 외부로 전송되지 않습니다.</p>
           <ProgressBar
-            value={prog ? prog.chunk / Math.max(1, prog.total) : 0}
+            value={prog ? (prog.phase === "done" ? 1 : prog.chunk / Math.max(1, prog.total)) : 0}
             label={
               prog
-                ? `${prog.chunk} / ${prog.total} 구간 · 이벤트 ${prog.events}개${prog.phase === "retry" ? " · 형식 오류로 재시도 중" : ""}`
-                : "대기 중"
+                ? prog.phase === "done"
+                  ? `${prog.total}개 구간 완료 · 이벤트 ${prog.events}개`
+                  : `${prog.chunk + 1} / ${prog.total} 구간 분석 중 · 생성 ${prog.generated ?? 0}토큰 · ${Math.round((prog.chunkElapsedMs ?? 0) / 1000)}초 · 지금까지 이벤트 ${prog.events}개${prog.phase === "retry" ? " · 형식 오류로 재시도 중" : ""}`
+                : phase === "extracting"
+                  ? "첫 구간 준비 중…"
+                  : "대기 중"
             }
           />
         </div>

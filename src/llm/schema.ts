@@ -46,19 +46,36 @@ export type LlmEvent = z.infer<ReturnType<typeof buildEventSchema>>;
 export type ValidatedEvent = LlmEvent & { chunkIndex: number; at: number /* 근거 첫 메시지 timestamp ms */ };
 
 /**
+ * 모델 출력용 "압축 형식" (속도 최적화).
+ * 소형 모델은 출력 토큰 수가 곧 시간이므로, 키를 짧게 하고 사람은 글자(A, B…)로만 쓰게 한다.
+ * 코드가 이를 LlmEvent(명세의 Event 타입)로 변환한 뒤 zod 로 검증한다.
+ *
+ *   {"t":"assign","task":"PPT 제작","who":"A","ev":["m0012"]}
+ *
+ * t: propose | assign | owner | status | deadline | cancel | decision | question
+ */
+export const WIRE_STATUS = { todo: "not_started", doing: "in_progress", done: "done", reopen: "reopened", check: "needs_check" } as const;
+export const WIRE_KIND = { propose: "proposal", confirm: "confirmed", cancel: "cancelled" } as const;
+
+/** "[팀원A]" → "A" */
+export function letterOf(pseudonym: string): string {
+  return /^\[팀원([A-Z]+)\]$/.exec(pseudonym)?.[1] ?? pseudonym;
+}
+
+/**
  * WebLLM response_format 용 JSON schema (문자열로 넘김).
  * 확인: @mlc-ai/web-llm 0.2.89 lib/openai_api_protocols/chat_completion.d.ts
  *   ResponseFormat { type: "json_object", schema?: string }
- * 내부적으로 xgrammar 가 문법 제약을 건다. 너무 복잡한 스키마는 소형 모델에 불리하므로 단순하게 유지.
+ * 내부적으로 xgrammar 가 문법 제약을 건다 (공백은 최대 16개로 제한됨: lib/index.js compileJSONSchema 호출부).
  */
-export function buildJsonSchema(pseudonyms: string[], msgIds: string[], maxEvents = 12): string {
-  const P = { type: "string", enum: pseudonyms };
-  const E = { type: "array", items: { type: "string", enum: msgIds }, minItems: 1, maxItems: 4 };
+export function buildJsonSchema(pseudonyms: string[], msgIds: string[], maxEvents = 10): string {
+  const W = { type: "string", enum: pseudonyms.map(letterOf) };
+  const E = { type: "array", items: { type: "string", enum: msgIds }, minItems: 1, maxItems: 3 };
   const S = (maxLength: number) => ({ type: "string", minLength: 1, maxLength });
-  const obj = (type: string, props: Record<string, unknown>, required: string[]) => ({
+  const obj = (t: string, props: Record<string, unknown>, required: string[]) => ({
     type: "object",
-    properties: { type: { const: type }, ...props, evidence: E },
-    required: ["type", ...required, "evidence"],
+    properties: { t: { const: t }, ...props, ev: E },
+    required: ["t", ...required, "ev"],
     additionalProperties: false,
   });
   const schema = {
@@ -69,20 +86,14 @@ export function buildJsonSchema(pseudonyms: string[], msgIds: string[], maxEvent
         maxItems: maxEvents,
         items: {
           anyOf: [
-            obj("task_proposed", { taskRef: S(40), title: S(40), owner: P }, ["taskRef", "title"]),
-            obj("task_assigned", { taskRef: S(40), title: S(40), owner: P }, ["taskRef", "title", "owner"]),
-            obj("owner_changed", { taskRef: S(40), from: P, to: P }, ["taskRef", "to"]),
-            obj("status_changed", { taskRef: S(40), status: { type: "string", enum: [...STATUS_VALUES] } }, [
-              "taskRef",
-              "status",
-            ]),
-            obj("deadline_set", { taskRef: S(40), dateExpression: S(30) }, ["taskRef", "dateExpression"]),
-            obj("task_cancelled", { taskRef: S(40) }, ["taskRef"]),
-            obj("decision", { summary: S(80), kind: { type: "string", enum: ["proposal", "confirmed", "cancelled"] } }, [
-              "summary",
-              "kind",
-            ]),
-            obj("open_question", { question: S(80) }, ["question"]),
+            obj("propose", { task: S(30), who: W }, ["task"]),
+            obj("assign", { task: S(30), who: W }, ["task", "who"]),
+            obj("owner", { task: S(30), from: W, who: W }, ["task", "who"]),
+            obj("status", { task: S(30), s: { type: "string", enum: Object.keys(WIRE_STATUS) } }, ["task", "s"]),
+            obj("deadline", { task: S(30), when: S(20) }, ["task", "when"]),
+            obj("cancel", { task: S(30) }, ["task"]),
+            obj("decision", { text: S(60), k: { type: "string", enum: Object.keys(WIRE_KIND) } }, ["text", "k"]),
+            obj("question", { text: S(60) }, ["text"]),
           ],
         },
       },
@@ -91,6 +102,38 @@ export function buildJsonSchema(pseudonyms: string[], msgIds: string[], maxEvent
     additionalProperties: false,
   };
   return JSON.stringify(schema);
+}
+
+/** 압축 형식 → 명세의 Event 형태. 모르는 형식은 그대로 두어 zod 검증에서 걸러지게 한다. */
+export function fromWire(item: unknown, pseudonyms: string[]): unknown {
+  if (!item || typeof item !== "object") return item;
+  const w = item as Record<string, unknown>;
+  const toP = (x: unknown) => {
+    if (typeof x !== "string") return undefined;
+    return pseudonyms.find((p) => letterOf(p) === x || p === x) ?? x;
+  };
+  const task = typeof w.task === "string" ? w.task : undefined;
+  const evidence = w.ev;
+  switch (w.t) {
+    case "propose":
+      return { type: "task_proposed", taskRef: task, title: task, owner: toP(w.who), evidence };
+    case "assign":
+      return { type: "task_assigned", taskRef: task, title: task, owner: toP(w.who), evidence };
+    case "owner":
+      return { type: "owner_changed", taskRef: task, from: toP(w.from), to: toP(w.who), evidence };
+    case "status":
+      return { type: "status_changed", taskRef: task, status: WIRE_STATUS[w.s as keyof typeof WIRE_STATUS] ?? w.s, evidence };
+    case "deadline":
+      return { type: "deadline_set", taskRef: task, dateExpression: w.when, evidence };
+    case "cancel":
+      return { type: "task_cancelled", taskRef: task, evidence };
+    case "decision":
+      return { type: "decision", summary: w.text, kind: WIRE_KIND[w.k as keyof typeof WIRE_KIND] ?? w.k, evidence };
+    case "question":
+      return { type: "open_question", question: w.text, evidence };
+    default:
+      return item; // 이미 전체 형식이면 그대로
+  }
 }
 
 export interface ValidationIssue {
@@ -123,18 +166,21 @@ export function validateEvents(
   const schema = buildEventSchema(pseudonyms, msgIds);
   const events: LlmEvent[] = [];
   const issues: ValidationIssue[] = [];
-  for (const item of arr) {
-    const r = schema.safeParse(item);
+  for (const wire of arr) {
+    const item = fromWire(wire, pseudonyms);
+    // undefined 필드 제거 (선택 필드가 비었을 때)
+    const clean = item && typeof item === "object" ? Object.fromEntries(Object.entries(item).filter(([, v]) => v !== undefined)) : item;
+    const r = schema.safeParse(clean);
     if (r.success) {
       // 근거 중복 제거
       events.push({ ...r.data, evidence: [...new Set(r.data.evidence)] } as LlmEvent);
     } else {
-      const ids = (item as { evidence?: unknown })?.evidence;
+      const ids = (clean as { evidence?: unknown })?.evidence;
       const badId = Array.isArray(ids) && ids.some((id) => !msgIds.includes(String(id)));
       issues.push({
         chunkIndex,
         reason: badId ? "존재하지 않는 메시지 ID를 근거로 사용" : "스키마 불일치: " + r.error.issues[0]?.message,
-        raw: item,
+        raw: wire,
       });
     }
   }
