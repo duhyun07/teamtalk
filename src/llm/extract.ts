@@ -22,6 +22,8 @@ export interface ExtractProgress {
   generated?: number;
   /** 현재 구간 시작 후 경과 ms */
   chunkElapsedMs?: number;
+  /** 재시도 중이면 그 이유 */
+  retryReason?: string;
 }
 
 const LOG = (...a: unknown[]) => console.info("[팀톡]", ...a);
@@ -45,7 +47,7 @@ export async function runExtraction(opts: {
   const started = performance.now();
   const timeOf = new Map(opts.maskedMessages.map((m) => [m.id, m.timestamp.getTime()]));
   const reducer = new TaskReducer((id) => timeOf.get(id));
-  const chunks = chunkMessages(opts.maskedMessages, opts.chunkBudget ?? 1600);
+  const chunks = chunkMessages(opts.maskedMessages, opts.chunkBudget ?? 2000);
   const allEvents: (LlmEvent & { chunkIndex: number })[] = [];
   const validationIssues: ValidationIssue[] = [];
 
@@ -54,6 +56,7 @@ export async function runExtraction(opts: {
     if (opts.signal?.aborted) throw new DOMException("분석이 취소되었습니다.", "AbortError");
     const chunkStart = performance.now();
     let phase: ExtractProgress["phase"] = "running";
+    let retryReason: string | undefined;
     const report = (generated?: number) =>
       opts.onProgress?.({
         chunk: chunk.index,
@@ -62,6 +65,7 @@ export async function runExtraction(opts: {
         phase,
         generated,
         chunkElapsedMs: performance.now() - chunkStart,
+        retryReason,
       });
     report(0);
     const events = await extractChunk(
@@ -70,8 +74,9 @@ export async function runExtraction(opts: {
       reducer,
       opts.chat,
       validationIssues,
-      () => {
+      (reason) => {
         phase = "retry";
+        retryReason = reason;
         report(0);
       },
       report,
@@ -108,7 +113,7 @@ async function extractChunk(
   reducer: TaskReducer,
   chat: ChatFn,
   issuesOut: ValidationIssue[],
-  onRetry: () => void,
+  onRetry: (reason: string) => void,
   onDelta: (n: number) => void,
 ): Promise<LlmEvent[]> {
   const ids = chunk.messages.map((m) => m.id);
@@ -117,17 +122,10 @@ async function extractChunk(
   let lastIssues: ValidationIssue[] = [];
   // 최대 1번 재시도
   for (let attempt = 0; attempt < 2; attempt++) {
-    if (attempt > 0) onRetry();
-    let text: string;
+    if (attempt > 0) onRetry(lastIssues[0]?.reason ?? "다시 시도");
+    let r: Awaited<ReturnType<ChatFn>>;
     try {
-      const r = await chat(SYSTEM_PROMPT, user, schema, onDelta);
-      text = r.text;
-      LOG(`구간 ${chunk.index + 1} 응답`, { finish: r.finishReason, prompt: r.promptTokens, completion: r.completionTokens });
-      LOG(text.slice(0, 2000));
-      if (r.finishReason === "length") {
-        lastIssues = [{ chunkIndex: chunk.index, reason: "응답이 길이 제한으로 잘림", raw: text.slice(-300) }];
-        continue;
-      }
+      r = await chat(SYSTEM_PROMPT, user, schema, onDelta);
     } catch (e) {
       console.error("[팀톡] 모델 호출 오류", e);
       lastIssues = [{ chunkIndex: chunk.index, reason: "모델 호출 오류: " + String(e), raw: null }];
@@ -135,18 +133,34 @@ async function extractChunk(
       if (/context|prompt.*(long|exceed)|exceed/i.test(String(e))) break;
       continue;
     }
-    const v = validateEvents(text, pseudonyms, ids, chunk.index);
-    if (v.ok) {
+    LOG(`구간 ${chunk.index + 1} 응답`, { finish: r.finishReason, prompt: r.promptTokens, completion: r.completionTokens });
+    LOG(r.text.slice(0, 2000));
+    const v = validateEvents(r.text, pseudonyms, ids, chunk.index);
+    const cutReason =
+      r.finishReason === "timeout" ? "시간 제한 초과" : r.finishReason === "length" ? "응답 길이 제한 도달" : null;
+    if (v.ok && (!v.partial || v.events.length > 0)) {
+      // 잘린 응답이라도 완성된 이벤트가 있으면 재시도하지 않고 그만큼만 사용 (시간 절약)
       issuesOut.push(...v.issues);
+      if (v.partial || cutReason) {
+        issuesOut.push({
+          chunkIndex: chunk.index,
+          reason: `${cutReason ?? "응답이 잘림"}: 완성된 이벤트 ${v.events.length}개만 사용 (뒤쪽 일부 누락 가능)`,
+          raw: null,
+        });
+      }
       return v.events;
     }
-    lastIssues = v.issues;
+    lastIssues = cutReason
+      ? [{ chunkIndex: chunk.index, reason: `${cutReason}로 쓸 수 있는 결과 없음`, raw: r.text.slice(-300) }]
+      : v.issues.length
+        ? v.issues
+        : [{ chunkIndex: chunk.index, reason: "JSON 형식 오류", raw: r.text.slice(0, 300) }];
   }
   issuesOut.push(...lastIssues);
   return [];
 }
 
-/** 한 구간 생성 시간 제한. 넘으면 생성을 중단하고 잘린 응답으로 처리(재시도) */
+/** 한 구간 생성 시간 제한. 넘으면 생성을 중단하고 그때까지 완성된 이벤트만 사용 */
 const CHUNK_TIMEOUT_MS = 180_000;
 
 interface StreamChunk {
@@ -198,7 +212,7 @@ export function webllmChat(engine: {
       onDelta?.(n);
       return {
         text,
-        finishReason: timedOut ? "length" : finishReason,
+        finishReason: timedOut ? "timeout" : finishReason,
         promptTokens: usage?.prompt_tokens,
         completionTokens: usage?.completion_tokens,
       };

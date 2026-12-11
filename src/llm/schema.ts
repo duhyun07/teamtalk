@@ -92,8 +92,8 @@ export function buildJsonSchema(pseudonyms: string[], msgIds: string[], maxEvent
             obj("status", { task: S(30), s: { type: "string", enum: Object.keys(WIRE_STATUS) } }, ["task", "s"]),
             obj("deadline", { task: S(30), when: S(20) }, ["task", "when"]),
             obj("cancel", { task: S(30) }, ["task"]),
-            obj("decision", { text: S(60), k: { type: "string", enum: Object.keys(WIRE_KIND) } }, ["text", "k"]),
-            obj("question", { text: S(60) }, ["text"]),
+            obj("decision", { text: S(40), k: { type: "string", enum: Object.keys(WIRE_KIND) } }, ["text", "k"]),
+            obj("question", { text: S(40) }, ["text"]),
           ],
         },
       },
@@ -152,16 +152,24 @@ export function validateEvents(
   pseudonyms: string[],
   msgIds: string[],
   chunkIndex: number,
-): { ok: boolean; events: LlmEvent[]; issues: ValidationIssue[] } {
+): { ok: boolean; partial: boolean; events: LlmEvent[]; issues: ValidationIssue[] } {
   let parsed: unknown;
+  let partial = false;
+  const clean = stripThinking(rawText);
   try {
-    parsed = JSON.parse(stripThinking(rawText));
+    parsed = JSON.parse(clean);
   } catch {
-    return { ok: false, events: [], issues: [{ chunkIndex, reason: "JSON 형식이 아님", raw: rawText.slice(0, 500) }] };
+    // 길이 제한·시간 제한으로 잘린 응답: 끝까지 완성된 이벤트만 살린다
+    const salvaged = salvageEvents(clean);
+    if (salvaged === null) {
+      return { ok: false, partial: false, events: [], issues: [{ chunkIndex, reason: "JSON 형식이 아님", raw: rawText.slice(0, 500) }] };
+    }
+    parsed = { events: salvaged };
+    partial = true;
   }
   const arr = (parsed as { events?: unknown })?.events;
   if (!Array.isArray(arr)) {
-    return { ok: false, events: [], issues: [{ chunkIndex, reason: "events 배열이 없음", raw: parsed }] };
+    return { ok: false, partial: false, events: [], issues: [{ chunkIndex, reason: "events 배열이 없음", raw: parsed }] };
   }
   const schema = buildEventSchema(pseudonyms, msgIds);
   const events: LlmEvent[] = [];
@@ -184,7 +192,46 @@ export function validateEvents(
       });
     }
   }
-  return { ok: true, events, issues };
+  return { ok: true, partial, events, issues };
+}
+
+/**
+ * 잘린 JSON 에서 "events" 배열의 완성된 객체만 꺼낸다. 하나도 없으면 null.
+ * 문자열 안의 괄호는 무시한다.
+ */
+export function salvageEvents(text: string): unknown[] | null {
+  const m = /"events"\s*:\s*\[/.exec(text);
+  if (!m) return null;
+  const out: unknown[] = [];
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  let objStart = -1;
+  for (let i = m.index + m[0].length; i < text.length; i++) {
+    const c = text[i]!;
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') inStr = true;
+    else if (c === "{") {
+      if (depth === 0) objStart = i;
+      depth++;
+    } else if (c === "}") {
+      depth--;
+      if (depth === 0 && objStart >= 0) {
+        try {
+          out.push(JSON.parse(text.slice(objStart, i + 1)));
+        } catch {
+          /* 깨진 객체는 건너뜀 */
+        }
+        objStart = -1;
+      }
+    } else if (c === "]" && depth === 0) break;
+  }
+  return out;
 }
 
 /** 혹시 남아 있는 <think>...</think> 블록 제거 */

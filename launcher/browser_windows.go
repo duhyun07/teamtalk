@@ -51,6 +51,9 @@ func appArgs(url string) []string {
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--window-size=1400,900",
+		// 외장/내장 GPU 가 둘 다 있는 노트북에서 외장 GPU 사용 요청.
+		// 확인 필요: Chromium 스위치(force-high-performance-gpu)가 Windows 에서 적용되는지 실제 기기로 확인
+		"--force-high-performance-gpu",
 	}
 }
 

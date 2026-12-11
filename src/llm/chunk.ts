@@ -1,14 +1,21 @@
 import type { Message } from "../parser/types";
 
 /**
- * 토큰 수 추정 (보수적). Qwen 토크나이저 기준 한글은 대략 1글자 ≈ 1토큰 이하,
- * 영문/숫자/기호는 약 3~4글자 ≈ 1토큰으로 가정. 확인 필요: 실제 토크나이저로 측정하면 더 정확함.
+ * 토큰 수 추정. Qwen3 토크나이저(tokenizer.json)로 데모·실제 대화 프롬프트를 실제로 세어
+ * 글자 종류별 계수를 최소제곱으로 맞춘 값 (전체 합 오차 약 0.2%, 줄 단위 오차 p95 약 34%).
+ * 숫자는 한 자리씩 토큰이 되므로 계수가 크다. 안전하게 10% 여유를 더한다.
  */
 export function estimateTokens(text: string): number {
-  let hangul = 0;
-  for (const ch of text) if (ch >= "가" && ch <= "힣") hangul++;
-  const other = [...text].length - hangul;
-  return Math.ceil(hangul * 1.0 + other * 0.35);
+  let h = 0, j = 0, d = 0, a = 0, sp = 0, o = 0;
+  for (const ch of text) {
+    if (ch >= "가" && ch <= "힣") h++;
+    else if (ch >= "㄰" && ch <= "㆏") j++;
+    else if (ch >= "0" && ch <= "9") d++;
+    else if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")) a++;
+    else if (ch === " " || ch === "\n" || ch === "\t") sp++;
+    else o++;
+  }
+  return Math.ceil((h * 0.61 + j * 1.15 + d * 1.38 + a * 0.4 + sp * 0.63 + o * 0.47) * 1.1);
 }
 
 function pad(n: number): string {
@@ -16,11 +23,26 @@ function pad(n: number): string {
 }
 
 /** `[m0012 | 12/08 14:03 | [팀원A]] 내용` */
+/** 한 메시지가 AI 입력에서 차지할 수 있는 최대 토큰(추정). 붙여 넣은 긴 문서는 앞부분만 넣는다. */
+export const MAX_MESSAGE_TOKENS = 350;
+
+export function capMessage(text: string, maxTokens = MAX_MESSAGE_TOKENS): { text: string; cut: boolean } {
+  if (estimateTokens(text) <= maxTokens) return { text, cut: false };
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (estimateTokens(text.slice(0, mid)) <= maxTokens) lo = mid;
+    else hi = mid - 1;
+  }
+  return { text: text.slice(0, lo) + " …(긴 메시지라 이하 생략)", cut: true };
+}
+
 export function formatLine(m: Message): string {
   const d = m.timestamp;
   const ts = `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   // 데이터 블록 구분자를 대화 안에서 흉내 내지 못하게 무력화
-  const body = m.text.replace(/\n/g, " / ").replace(/<\/?\s*대화\s*>/g, "(대화)");
+  const body = capMessage(m.text).text.replace(/\n/g, " / ").replace(/<\/?\s*대화\s*>/g, "(대화)");
   return `[${m.id} | ${ts} | ${m.sender}] ${body}`;
 }
 
@@ -43,7 +65,7 @@ export function isSmallTalk(text: string): boolean {
 }
 
 /** 사용자 메시지만 시간 순서로 토큰 예산에 맞춰 분할 (순수 잡담은 제외) */
-export function chunkMessages(messages: Message[], budget = 1600): Chunk[] {
+export function chunkMessages(messages: Message[], budget = 2000): Chunk[] {
   const user = messages.filter((m) => m.type === "user" && !isSmallTalk(m.text)).sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
   const chunks: Chunk[] = [];
   let cur: Chunk = { index: 0, messages: [], lines: [], tokens: 0 };

@@ -95,7 +95,7 @@ export function Analyze({
               prog
                 ? prog.phase === "done"
                   ? `${prog.total}개 구간 완료 · 이벤트 ${prog.events}개`
-                  : `${prog.chunk + 1} / ${prog.total} 구간 분석 중 · 생성 ${prog.generated ?? 0}토큰 · ${Math.round((prog.chunkElapsedMs ?? 0) / 1000)}초 · 지금까지 이벤트 ${prog.events}개${prog.phase === "retry" ? " · 형식 오류로 재시도 중" : ""}`
+                  : `${prog.chunk + 1} / ${prog.total} 구간 분석 중 · 생성 ${prog.generated ?? 0}토큰 · ${Math.round((prog.chunkElapsedMs ?? 0) / 1000)}초 · 지금까지 이벤트 ${prog.events}개${prog.phase === "retry" ? ` · 재시도 중 (이유: ${prog.retryReason ?? "알 수 없음"})` : ""}`
                 : phase === "extracting"
                   ? "첫 구간 준비 중…"
                   : "대기 중"

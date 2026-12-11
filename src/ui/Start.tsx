@@ -62,6 +62,13 @@ export function Start({
           <p className="mt-2 text-sm text-mint-700">
             ✔ WebGPU 사용 가능 — 브라우저 안에서 AI 분석을 실행할 수 있습니다.
             {gpu.shaderF16 === false && " (shader-f16 미지원 GPU: 설정에서 f32 모델을 권장합니다.)"}
+            {gpu.adapterName && <span className="mt-1 block text-navy-700">사용 GPU: {gpu.adapterName}</span>}
+            {gpu.likelyIntegrated && (
+              <span className="mt-1 block text-amber-800">
+                내장 GPU로 실행되고 있어 분석이 느릴 수 있습니다. 외장 GPU가 있다면 Windows 설정 → 디스플레이 → 그래픽에서
+                Chrome/Edge를 "고성능"으로 지정해 주세요.
+              </span>
+            )}
           </p>
         ) : (
           <div className="mt-2 text-sm text-red-700">
