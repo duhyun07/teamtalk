@@ -66,35 +66,40 @@ export function letterOf(pseudonym: string): string {
  * WebLLM response_format 용 JSON schema (문자열로 넘김).
  * 확인: @mlc-ai/web-llm 0.2.89 lib/openai_api_protocols/chat_completion.d.ts
  *   ResponseFormat { type: "json_object", schema?: string }
- * 내부적으로 xgrammar 가 문법 제약을 건다 (공백은 최대 16개로 제한됨: lib/index.js compileJSONSchema 호출부).
+ * 내부적으로 xgrammar(@mlc-ai/web-xgrammar 0.1.27)가 문법을 컴파일한다.
+ *
+ * 주의 (GrammarMatcherInitError: Aborted() 재현·수정):
+ *  - maxLength/minLength/maxItems 는 문법 규칙으로 펼쳐져 컴파일 1회에 wasm 메모리 약 700MB 를 쓰고,
+ *    구간마다 스키마가 달라 매번 새로 컴파일되면 4번째 구간에서 메모리 한도를 넘어 Aborted() 가 났다.
+ *  - 참여자 수가 다른 스키마도 서로 다른 문법이라, 앱을 끄지 않고 여러 파일을 분석하면 같은 문제가 났다.
+ *  - 그래서 스키마를 완전히 고정했다: 길이·개수 제한 없음, 사람·메시지 ID 는 enum 대신 패턴,
+ *    이벤트 종류별 anyOf 대신 평평한 객체 하나 (컴파일 메모리 약 570MB → 170MB, 1.2초 → 0.3초).
+ *    → 앱 실행 중 한 번만 컴파일되고 WebLLM 이 재사용한다.
+ *  - 종류별 필수 필드, 실제 참여자, 그 구간의 메시지 ID, 길이는 출력 후 zod(buildEventSchema)와 fromWire 로 강제한다.
+ *  - 회귀 테스트: src/llm/grammar.test.ts (QWEN_VOCAB 필요)
  */
-export function buildJsonSchema(pseudonyms: string[], msgIds: string[], maxEvents = 10): string {
-  const W = { type: "string", enum: pseudonyms.map(letterOf) };
-  const E = { type: "array", items: { type: "string", enum: msgIds }, minItems: 1, maxItems: 3 };
-  const S = (maxLength: number) => ({ type: "string", minLength: 1, maxLength });
-  const obj = (t: string, props: Record<string, unknown>, required: string[]) => ({
-    type: "object",
-    properties: { t: { const: t }, ...props, ev: E },
-    required: ["t", ...required, "ev"],
-    additionalProperties: false,
-  });
+export function buildJsonSchema(): string {
+  const who = { type: "string", pattern: "^[A-Z]{1,2}$" };
   const schema = {
     type: "object",
     properties: {
       events: {
         type: "array",
-        maxItems: maxEvents,
         items: {
-          anyOf: [
-            obj("propose", { task: S(30), who: W }, ["task"]),
-            obj("assign", { task: S(30), who: W }, ["task", "who"]),
-            obj("owner", { task: S(30), from: W, who: W }, ["task", "who"]),
-            obj("status", { task: S(30), s: { type: "string", enum: Object.keys(WIRE_STATUS) } }, ["task", "s"]),
-            obj("deadline", { task: S(30), when: S(20) }, ["task", "when"]),
-            obj("cancel", { task: S(30) }, ["task"]),
-            obj("decision", { text: S(40), k: { type: "string", enum: Object.keys(WIRE_KIND) } }, ["text", "k"]),
-            obj("question", { text: S(40) }, ["text"]),
-          ],
+          type: "object",
+          properties: {
+            t: { type: "string", enum: ["propose", "assign", "owner", "status", "deadline", "cancel", "decision", "question"] },
+            task: { type: "string" },
+            who,
+            from: who,
+            s: { type: "string", enum: Object.keys(WIRE_STATUS) },
+            when: { type: "string" },
+            text: { type: "string" },
+            k: { type: "string", enum: Object.keys(WIRE_KIND) },
+            ev: { type: "array", items: { type: "string", pattern: "^m[0-9]{4}$" } },
+          },
+          required: ["t", "ev"],
+          additionalProperties: false,
         },
       },
     },
@@ -102,6 +107,11 @@ export function buildJsonSchema(pseudonyms: string[], msgIds: string[], maxEvent
     additionalProperties: false,
   };
   return JSON.stringify(schema);
+}
+
+/** 문법에서 길이 제한을 뺐으므로, 긴 문자열은 거부하지 않고 잘라서 쓴다 */
+function clip(x: unknown, n: number): unknown {
+  return typeof x === "string" ? x.trim().slice(0, n) : x;
 }
 
 /** 압축 형식 → 명세의 Event 형태. 모르는 형식은 그대로 두어 zod 검증에서 걸러지게 한다. */
@@ -112,8 +122,8 @@ export function fromWire(item: unknown, pseudonyms: string[]): unknown {
     if (typeof x !== "string") return undefined;
     return pseudonyms.find((p) => letterOf(p) === x || p === x) ?? x;
   };
-  const task = typeof w.task === "string" ? w.task : undefined;
-  const evidence = w.ev;
+  const task = typeof w.task === "string" ? (clip(w.task, 40) as string) : undefined;
+  const evidence = Array.isArray(w.ev) ? w.ev.slice(0, 4) : w.ev;
   switch (w.t) {
     case "propose":
       return { type: "task_proposed", taskRef: task, title: task, owner: toP(w.who), evidence };
@@ -124,13 +134,13 @@ export function fromWire(item: unknown, pseudonyms: string[]): unknown {
     case "status":
       return { type: "status_changed", taskRef: task, status: WIRE_STATUS[w.s as keyof typeof WIRE_STATUS] ?? w.s, evidence };
     case "deadline":
-      return { type: "deadline_set", taskRef: task, dateExpression: w.when, evidence };
+      return { type: "deadline_set", taskRef: task, dateExpression: clip(w.when, 30), evidence };
     case "cancel":
       return { type: "task_cancelled", taskRef: task, evidence };
     case "decision":
-      return { type: "decision", summary: w.text, kind: WIRE_KIND[w.k as keyof typeof WIRE_KIND] ?? w.k, evidence };
+      return { type: "decision", summary: clip(w.text, 80), kind: WIRE_KIND[w.k as keyof typeof WIRE_KIND] ?? w.k, evidence };
     case "question":
-      return { type: "open_question", question: w.text, evidence };
+      return { type: "open_question", question: clip(w.text, 80), evidence };
     default:
       return item; // 이미 전체 형식이면 그대로
   }

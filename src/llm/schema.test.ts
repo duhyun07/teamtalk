@@ -54,8 +54,31 @@ describe("LLM 출력 검증", () => {
     expect(r.issues).toHaveLength(1); // 없는 사람 Z
   });
   it("JSON schema 문자열 생성", () => {
-    const s = JSON.parse(buildJsonSchema(P, ids));
-    expect(s.properties.events.items.anyOf).toHaveLength(8);
+    const s = JSON.parse(buildJsonSchema());
+    expect(s.properties.events.items.properties.t.enum).toHaveLength(8);
+  });
+  it("문법 폭발을 막기 위해 스키마를 고정한다: 길이·개수 제한, anyOf, 참여자·ID 목록 없음 (Aborted() 회귀 방지)", () => {
+    const text = buildJsonSchema();
+    expect(text).not.toMatch(/maxLength|minLength|maxItems|minItems|anyOf|팀원/);
+    expect(text).not.toContain("m0001");
+  });
+  it("종류별 필수 필드가 빠진 이벤트는 코드가 거부한다", () => {
+    const raw = JSON.stringify({ events: [{ t: "assign", task: "PPT", ev: ["m0001"] }, { t: "status", task: "T1", ev: ["m0001"] }] });
+    const r = validateEvents(raw, P, ids, 0);
+    expect(r.events).toHaveLength(0);
+    expect(r.issues).toHaveLength(2);
+  });
+  it("관계없는 필드가 섞여도 해당 종류의 필드만 쓴다", () => {
+    const raw = JSON.stringify({ events: [{ t: "assign", task: "PPT", who: "A", s: "done", when: "내일", ev: ["m0001"] }] });
+    expect(validateEvents(raw, P, ids, 0).events).toEqual([
+      { type: "task_assigned", taskRef: "PPT", title: "PPT", owner: "[팀원A]", evidence: ["m0001"] },
+    ]);
+  });
+  it("긴 문자열은 거부하지 않고 자른다", () => {
+    const raw = JSON.stringify({ events: [{ t: "assign", task: "가".repeat(100), who: "A", ev: ["m0001"] }] });
+    const r = validateEvents(raw, P, ids, 0);
+    expect(r.events).toHaveLength(1);
+    expect((r.events[0] as { title: string }).title).toHaveLength(40);
   });
 });
 

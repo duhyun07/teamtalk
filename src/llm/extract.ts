@@ -117,7 +117,7 @@ async function extractChunk(
   onDelta: (n: number) => void,
 ): Promise<LlmEvent[]> {
   const ids = chunk.messages.map((m) => m.id);
-  const schema = buildJsonSchema(pseudonyms, ids);
+  const schema = buildJsonSchema(); // 항상 동일 → WebLLM 이 문법 컴파일 결과 재사용
   const user = buildUserPrompt(chunk, pseudonyms, reducer.summary());
   let lastIssues: ValidationIssue[] = [];
   // 최대 1번 재시도

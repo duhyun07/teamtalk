@@ -12,7 +12,8 @@
 | Windows 실행 파일 (`TeamTalk.exe`) | 빌드 완료. 내장 서버는 테스트함. Windows에서 실제 실행은 **확인 안 됨** |
 | Phase 2 ~ 4 | 일부 기능만 앞당겨 구현함 (아래 5절). 아직 시작 전 |
 | 실제 대화 파일 "형식 오류로 재시도" 문제 | 원인 분석 후 수정 (아래 3.9절). 실제 기기 재확인 필요 |
-| 빌드 / 테스트 | `npm run build` 통과 · `npm test` 단위 테스트 110개 통과 |
+| `GrammarMatcherInitError: Aborted()` | Node 에서 재현 후 수정 (아래 3.10절). 브라우저 재확인 필요 |
+| 빌드 / 테스트 | `npm run build` 통과 · `npm test` 단위 테스트 114개 통과 (+ xgrammar 컴파일 테스트 1개, 어휘표 있을 때만 실행) |
 
 ### 커밋 이력
 
@@ -22,7 +23,8 @@
 | `5b66d4d` | 분석 속도 개선: 스트리밍 진행 표시, 압축 출력 형식, 짧은 프롬프트, 잡담 제외 |
 | `ca68d45` | Windows 실행 파일(TeamTalk.exe) 추가 |
 | `f5e92cf` | 진행 상황 문서 추가 · GitHub 푸시, Release v0.1.0 |
-| (이번 커밋) | 실제 대화 파일 분석 오류 수정 · Release v0.1.1 |
+| `3ff7bc3` | 실제 대화 파일 분석 오류 수정 · Release v0.1.1 |
+| (이번 커밋) | `GrammarMatcherInitError: Aborted()` 수정 · Release v0.1.2 |
 
 ## 2. 시작 전 확인한 사항 (설치된 `@mlc-ai/web-llm@0.2.89` 소스 기준)
 
@@ -195,6 +197,22 @@ launcher/            Go 실행기 (exe 안에 웹앱 내장)
 - **GPU 확인:** 시작 화면에 사용 GPU 이름을 표시하고, 내장 GPU로 잡히면 Windows 그래픽 설정에서 고성능으로 지정하라고 안내함.
 - **exe 실행기:** Chrome/Edge 를 `--force-high-performance-gpu` 로 실행해 외장 GPU 사용을 요청함 (실제 적용 여부 확인 필요).
 
+### 3.10 `GrammarMatcherInitError: Aborted()` 수정 (v0.1.2)
+
+증상: 분석 중 `GrammarMatcherInitError: Failed to initialize the grammar matcher for response format 'json_object': Aborted()`.
+이전의 "형식 오류로 재시도"도 이 오류였을 가능성이 높다 (모델 호출 오류가 재시도로 이어졌음).
+
+재현 (Node, WebLLM 과 같은 xgrammar 0.1.27 · 같은 호출 인자 · 공개 Qwen3 어휘표 151,936개):
+- 기존 스키마는 컴파일 1회에 wasm 메모리 약 700MB 를 썼고 해제되지 않았음. 원인은 문자열 길이 제한, 배열 개수 제한, 구간별 메시지 ID enum.
+- 구간마다 스키마가 달라 매번 새로 컴파일됐고, 4번째 구간에서 메모리 한도를 넘어 `Aborted()` 가 났음. 그 뒤로는 모든 컴파일이 실패함.
+- 길이 제한만 뺀 스키마도 참여자 수가 다르면 다른 문법이 되어, 서로 다른 스키마 4개째에서 같은 오류가 났음.
+
+수정:
+- **스키마 완전 고정:** 길이·개수 제한을 없애고, 사람과 메시지 ID 는 enum 대신 패턴(`^[A-Z]{1,2}$`, `^m[0-9]{4}$`)으로 바꿨다. 이벤트 종류별 `anyOf` 대신 평평한 객체 하나를 쓴다.
+- **효과:** 컴파일 메모리 약 700MB → 약 170MB, 컴파일 시간 약 5초 → 0.3초. 앱 실행 중 한 번만 컴파일된다.
+- **검증 위치 이동:** 종류별 필수 필드, 실제 참여자, 그 구간의 메시지 ID 는 출력 후 zod 가 검증한다. 긴 문자열은 거부하지 않고 자른다.
+- **회귀 테스트:** `src/llm/grammar.test.ts` 가 실제 Qwen3 어휘표로 12회 연속 컴파일한다. `node scripts/qwen-vocab.mjs <경로>` 로 어휘표를 만든 뒤 `QWEN_VOCAB=<경로> npx vitest run src/llm/grammar.test.ts` 로 실행한다.
+
 ## 4. 실행 방법
 
 ```bash
@@ -211,7 +229,7 @@ node scripts/gen-fixtures.mjs   # 데모 TXT·정답 라벨 다시 생성
 
 ## 5. 테스트
 
-`npm test` 결과: 단위 테스트 110개 통과.
+`npm test` 결과: 단위 테스트 114개 통과. xgrammar 컴파일 테스트는 Qwen3 어휘표(`QWEN_VOCAB`)가 있을 때만 실행된다.
 
 | 파일 | 다루는 내용 |
 |---|---|
@@ -221,6 +239,7 @@ node scripts/gen-fixtures.mjs   # 데모 TXT·정답 라벨 다시 생성
 | `domain/reducer.test.ts` | 제안/확정, 담당 변경 이력, 업무 병합, 재개, 마감 계산, 모호한 마감, 충돌, 질문 해결, 결정·업무 취소 |
 | `llm/schema.test.ts` | 출력 검증, 없는 가명·메시지 ID 거부, 비JSON, `<think>` 제거, 압축 형식 변환, 잡담 필터 |
 | `llm/extract.test.ts` | 잘린 응답 살리기, 시간 초과 시 재시도 안 함, 재시도 이유, 긴 메시지 자르기, 토큰 추정 |
+| `llm/grammar.test.ts` | WebLLM 과 같은 방식으로 xgrammar 연속 컴파일 (`Aborted()` 회귀 방지, `QWEN_VOCAB` 필요) |
 | `llm/models.test.ts` | 모델 ID·VRAM·context 가 설치된 WebLLM 과 일치하는지 |
 
 ## 6. 확인되지 않은 것 / 위험 요소
